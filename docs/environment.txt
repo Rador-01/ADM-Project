@@ -1,0 +1,13 @@
+PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit
+server_version = 16.16 (Debian 16.16-1.pgdg13+1)
+block_size = 8192
+segment_size = 1GB
+data_checksums = off
+server_encoding = UTF8
+autovacuum = off
+shared_buffers = 128MB
+full_page_writes = on
+wal_level = replica
+pageinspect = 1.12
+secrets options = ['autovacuum_enabled=false']
+secrets file = base/16384/16430

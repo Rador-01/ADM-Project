@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: t1-postgres
+    command: postgres -c autovacuum=off
+    environment:
+      POSTGRES_USER: t1
+      POSTGRES_PASSWORD: t1
+      POSTGRES_DB: carving
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./database/init:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: pg_isready -U t1 -d carving
+      interval: 3s
+      retries: 40
+
+volumes:
+  pgdata:

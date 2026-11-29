@@ -1,0 +1,41 @@
+# ADM Project T1: Page Carving
+
+After a DELETE in PostgreSQL, can someone who copies the raw table file read the deleted rows? We write a Python parser for raw heap pages, try to recover deleted rows, and test VACUUM as a defense.
+
+Seed paper: J. Wagner, A. Rasin, J. Grier. Database forensic analysis through internal structure carving. Digital Investigation 14 (DFRWS 2015). doi:10.1016/j.diin.2015.05.013
+
+Everything runs locally in Docker with synthetic data.
+
+## Team
+
+- Builder: Riad Benbrahim
+- Attacker: 
+- Defender and writer:
+
+## Setup
+
+Needs Docker and Python 3.
+
+```
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+docker compose up -d --wait
+python -m database.generate --rows 1000 --seed 42
+python -m database.env_info
+```
+
+Open psql: `docker compose exec postgres psql -U t1 -d carving`
+
+Reset everything: `docker compose down -v`
+
+## Schema
+
+```sql
+CREATE TABLE secrets (
+    id integer NOT NULL,
+    secret text NOT NULL
+) WITH (autovacuum_enabled = false);
+```
+
+Values look like SECRET-000042-k3f9a1. The same seed always gives the same data. The full dataset is saved in data/ as a CSV.
