@@ -25,6 +25,12 @@ python -m database.generate --rows 1000 --seed 42
 python -m database.env_info
 ```
 
+Take a snapshot (copy of the raw table file) into snapshots/:
+
+```
+python -m database.snapshot after_delete
+```
+
 Open psql: `docker compose exec postgres psql -U t1 -d carving`
 
 Reset everything: `docker compose down -v`
