@@ -18,7 +18,7 @@ def parse_page_header(page):
         "<IIHHHHHHI", page, 0
     )
     return {
-        "lsn": f"{xlogid:X}/{xrecoff:08X}",
+        "lsn": f"{xlogid:X}/{xrecoff:X}",
         "checksum": checksum,
         "flags": flags,
         "lower": lower,
@@ -126,7 +126,8 @@ def parse_page(page, page_no):
 
 
 def parse_file(path):
-    data = open(path, "rb").read()
+    with open(path, "rb") as f:
+        data = f.read()
     if len(data) % PAGE_SIZE != 0:
         raise ValueError(f"{path}: size {len(data)} is not a multiple of {PAGE_SIZE}")
     pages = []

@@ -39,6 +39,13 @@ python -m src.parser snapshots/after_delete.heap --rows deleted
 
 `--rows` can be all, deleted or live. `--csv out.csv` saves every record.
 
+Check the parser against pageinspect (right after a snapshot) and run the tests:
+
+```
+python -m tests.check_pageinspect snapshots/after_delete.heap
+python -m unittest
+```
+
 Open psql: `docker compose exec postgres psql -U t1 -d carving`
 
 Reset everything: `docker compose down -v`
@@ -53,3 +60,7 @@ CREATE TABLE secrets (
 ```
 
 Values look like SECRET-000042-k3f9a1. The same seed always gives the same data. The full dataset is saved in data/ as a CSV.
+
+## Parser limits
+
+Only the secrets schema (integer and text), no NULLs, no TOAST or compressed values. Only rows reachable through line pointers, leftover bytes in free space are not searched yet. A row locked with SELECT FOR UPDATE would also show as deleted.
