@@ -31,6 +31,14 @@ Take a snapshot (copy of the raw table file) into snapshots/:
 python -m database.snapshot after_delete
 ```
 
+Run the parser on a snapshot:
+
+```
+python -m src.parser snapshots/after_delete.heap --rows deleted
+```
+
+`--rows` can be all, deleted or live. `--csv out.csv` saves every record.
+
 Open psql: `docker compose exec postgres psql -U t1 -d carving`
 
 Reset everything: `docker compose down -v`
