@@ -8,9 +8,9 @@ Everything runs locally in Docker with synthetic data.
 
 ## Team
 
-- Builder: Riad Benbrahim
-- Attacker: 
-- Defender and writer:
+- Houda Toudali
+- Aya Benjelloun 
+- Riad Benbrahim
 
 ## Setup
 
