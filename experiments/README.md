@@ -1,77 +1,35 @@
-# T1: Page Carving | Attacker | J2
+# T1 baseline integration
 
-This package prepares the baseline experiment. It uses synthetic data only and does not contain a heap parser or real recovery results. Run database scripts only on your own disposable local PostgreSQL laboratory.
+Use only the dedicated disposable local laboratory. The Builder's PostgreSQL 16 service uses database `carving`, user `t1`, port 5433 and password `t1`. Install Docker, a local `psql` client, Python 3 and `pip install -r requirements.txt` (psycopg). Run commands from the repository root. The commands below are for Task 6B, not Task 6A.
 
-## Files
+The agreed table is `public.secrets(id integer NOT NULL, secret text NOT NULL)` with table autovacuum disabled. There is no primary key or uniqueness constraint. Preparation creates this table with the Builder's definition and fails if it exists; it never drops an existing table. Use a fresh disposable database. Do not run `database.generate`, which drops and recreates the table and generates different data. The compose configuration also disables autovacuum server-wide. Confirm settings for each trial.
 
-- `experiments/generate_dataset.py`: creates 1,000 synthetic records and selects 100 for deletion.
-- `experiments/fixtures/dataset.csv`: initial records.
-- `experiments/fixtures/deleted_ids.csv`: selected IDs (random selection seed 42).
-- `experiments/fixtures/ground_truth.csv`: expected ID/value pairs for the selected records.
-- `experiments/prepare_dataset.sql`: loads the dataset into a new test schema.
-- `experiments/delete_records.sql`: checks the fixtures, exports actual ground truth, deletes the selected rows and commits.
-- `experiments/verify_deletion.sql`: checks logical deletion in a new session.
-- `experiments/evaluate_recovery.py`: measures recovery from the Builder's decoded CSV.
-- `results/recovery_results.csv`: empty results template.
+`fixtures/dataset.csv` contains 1,000 short synthetic values suitable for the parser. `deleted_ids.csv` contains 100 distinct IDs selected with seed 42; `ground_truth.csv` contains their original values. Values are randomly generated independently of IDs. Preserve these files per trial. The deletion script verifies the fixtures and exports actual database values to `ground_truth_db.csv` before deletion. This export is not transactional: discard it if the script fails. Keep ground truth and fixtures away from the parser; only the evaluator receives them.
 
-## 1. Before integration
+## Future baseline procedure
 
-Use Python 3. No external Python packages are required. The three CSV fixtures are already generated, so you do not need to run the generator now. If you want a fresh dataset, move all three fixture files to a separate trial folder before running:
+Commit the prediction before any measurement. Start a fresh authorized lab and ensure no concurrent writes or other sessions access the table during snapshot acquisition. Record the commit IDs or hashes of the parser, scripts, fixtures and prediction, and archive the outputs for each trial. The following assumes the service is running and the database has no `public.secrets` table:
 
 ```sh
-python experiments/generate_dataset.py
+export PGPASSWORD=t1
+psql -h 127.0.0.1 -p 5433 -U t1 -d carving -v ON_ERROR_STOP=1 -f experiments/prepare_dataset.sql
+python -m database.env_info
+python -m database.snapshot baseline
+python -m src.parser snapshots/baseline.heap --csv /tmp/baseline_parser.csv
+python -c 'import csv; a=list(csv.DictReader(open("experiments/fixtures/dataset.csv"))); b=list(csv.DictReader(open("/tmp/baseline_parser.csv"))); assert len(b)==len(a)==1000 and all(r["status"]=="live" and not r["error"] for r in b) and {(r["id"],r["secret"]) for r in a}=={(r["id"],r["secret"]) for r in b}; print("Baseline parser matches 1000 records")'
+psql -h 127.0.0.1 -p 5433 -U t1 -d carving -v ON_ERROR_STOP=1 -f experiments/delete_records.sql
+python -m database.snapshot after_delete
+psql -h 127.0.0.1 -p 5433 -U t1 -d carving -v ON_ERROR_STOP=1 -f experiments/verify_deletion.sql
+python -m src.parser snapshots/after_delete.heap --csv /tmp/after_delete_parser.csv
+python experiments/evaluate_recovery.py /tmp/after_delete_parser.csv --ground-truth experiments/fixtures/ground_truth_db.csv --mode parser --results results/recovery_results.csv --trial 1 --condition after_delete
 ```
 
-The fixed seed makes the deletion selection repeatable. Values are independently generated with `secrets`, are unique, and are not derived from the IDs. Reuse the supplied dataset to reproduce the same starting values. For new independent trials, save each dataset and its selection seed; never overwrite previous trial data.
+Stop if any command fails. Archive the exported ground truth and both snapshot `.heap` and `.json` files, parser CSV, environment information, SQL logs and results before another trial. `database.env_info` overwrites `docs/environment.txt`, so preserve any existing file before running it. Snapshots with the same name and the database ground truth export are overwritten. Use distinct names or archive them first. Five independent trials per condition are planned, not implemented automatically; regenerate and archive fixtures for independent trials, recording their selection seed. The generator refuses to overwrite fixtures. Coordinate fresh database setup with the Builder. Coordinate future paired defense conditions with the Defender; VACUUM trials are not implemented here.
 
-Commit the hypotheses before measuring. Confirm PostgreSQL version, schema and parser output with the Builder. The proposed table is `t1_lab.lab_records(id INTEGER PRIMARY KEY, secret TEXT NOT NULL)`. Autovacuum is disabled on this test table, not on the entire server. The primary key index is not an attack input.
+The snapshot tool runs `CHECKPOINT` after querying relation identity and size, then copies the heap and checks its size and records a hash. COMMIT alone does not flush dirty pages. The checkpoint and copy are not atomic with concurrent writes, so keep the table quiescent throughout. Capture immediately after the delete commit, before verification or any other table access, which could prune pages. Snapshot metadata assumes 8192-byte pages; confirm `block_size` is 8192 and the relation is unsegmented. The snapshot lookup uses an unqualified relation name; ensure no other `secrets` table exists. The Builder must address these limitations if those conditions cannot be guaranteed.
 
-## 2. Run with the Builder
+## Parser and evaluation
 
-The commands below assume that the Builder has exposed the local PostgreSQL laboratory to a local `psql` client, with an empty disposable database named `t1_lab`, port 5432 and user `postgres`. Replace these connection values with the Builder's actual settings. Run from the package root so that the client-side `\copy` paths work. If using `psql` inside Docker instead, the Builder must make this package accessible inside the container and run from the same relative directory. Do not use an existing non-laboratory database.
+The parser takes a copied heap file and exports every line pointer, regardless of `--rows`, with columns `page,lp,lp_flags,lp_off,lp_len,xmin,xmax,status,id,secret,error`. Flags are normal, unused, redirect or dead. Normal pointers may decode an integer and short text; other pointers can contain metadata only. Unsupported or malformed entries are reported separately. TOAST, compression, free-space carving and other schemas are unsupported. A missing line pointer does not prove physical erasure.
 
-```sh
-psql -h localhost -p 5432 -U postgres -d t1_lab -f experiments/prepare_dataset.sql
-```
-
-Expected (not measured): 1,000 rows. Record the actual version, block size and table settings. Ask the Builder to obtain a consistent pre-deletion heap snapshot and validate the parser against the initial dataset. Avoid concurrent sessions and background activity. The preparation script deliberately fails if the test schema already exists; use a new disposable database for another trial.
-
-```sh
-psql -h localhost -p 5432 -U postgres -d t1_lab -f experiments/delete_records.sql
-```
-
-This saves `ground_truth_db.csv` using the actual values in PostgreSQL before deleting the rows. It checks that these values match the prepared ground truth. The CSV export is a client-side file and is not rolled back if a later SQL operation fails; only use it if the full script completes successfully and commits. Archive it with each trial. Expected: 100 deleted rows.
-
-**Stop after deletion.** Ask the Builder to capture a consistent post-deletion heap snapshot before running the verification queries. Record the snapshot method, time and relation identity. COMMIT alone does not guarantee that a raw file copy contains the latest page contents. Do not copy a changing file and assume consistency. Even with autovacuum disabled, page accesses may trigger pruning.
-
-After the snapshot, verify in a new SQL session:
-
-```sh
-psql -h localhost -p 5432 -U postgres -d t1_lab -f experiments/verify_deletion.sql
-```
-
-Expected (not measured): `remaining_rows = 900` and `deleted_ids_still_visible = 0`. If any check fails, stop and record the failed trial.
-
-## 3. Evaluate the parser output
-
-The Builder should provide a CSV named `recovered.csv` with at least `id,secret` columns. Keep the full dataset, deletion IDs, ground truth and SQL logs outside the parser's input directory. The parser receives only the heap copy and schema/storage information. The evaluator alone receives the ground truth. Do not use this CSV contract as proof that the Builder has already implemented it.
-
-If the parser returns all decoded records (live and deleted):
-
-```sh
-python experiments/evaluate_recovery.py recovered.csv --ground-truth experiments/fixtures/ground_truth_db.csv --mode all
-```
-
-If the parser explicitly returns only records it claims are deleted:
-
-```sh
-python experiments/evaluate_recovery.py recovered.csv --ground-truth experiments/fixtures/ground_truth_db.csv --mode claimed-deleted --results results/recovery_results.csv --trial 1 --condition after_delete
-```
-
-Use `--results`, `--trial` and `--condition` together to save an actual measured trial. The results template assumes the 1,000-row baseline. `all` mode counts unique exact ID/value matches but does not measure deletion-classification false positives. `claimed-deleted` counts each unique claimed ID/value pair absent from ground truth as a false positive, including a live row or a wrong value. Duplicate exact pairs are counted once. An empty recovered CSV must still have the `id,secret` header. Invalid CSV input is reported as an error, not as zero recovery. A header-only result template is supplied because no real experiments have been run.
-
-For pre-deletion parser validation, compare decoded records to the initial dataset separately (all 1,000 records should match); do not log this as a deleted-row recovery trial. For later VACUUM experiments, agree on paired snapshots and controls with the Defender. Keep raw outputs and metadata (version, snapshot hash/time, autovacuum, parser revision, trial and workload) with each trial.
-
-## Status
-
-J2 preparation only. The schema and CSV contract are proposals and must be agreed with the Builder. Python fixture generation and evaluation can be tested without a database. PostgreSQL execution, raw snapshot acquisition and parser integration require the team's local environment.
+`--mode parser` counts unique exact ID and secret pairs claimed deleted and reports unique incorrect claimed pairs as false positives. Live rows are excluded from deleted claims. This is a claim based on xmax and an infomask bit, not a transaction visibility check: locks and aborted transactions can be misclassified. A wrong secret for a selected ID is an incorrect claim, not a correct recovery. Metadata-only and unsupported counts are printed but are not saved in the results template; archive the evaluation output. `--mode all` and `--mode claimed-deleted` accept simple `id,secret` CSV files; all mode does not measure false positives. No simulated results belong in `results/recovery_results.csv`.
