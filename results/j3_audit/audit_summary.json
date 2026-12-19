@@ -1,0 +1,33 @@
+{
+  "formal_trials": 45,
+  "pilot_trials": 2,
+  "attempts": 48,
+  "failed_attempts": 1,
+  "verified_snapshots": 93,
+  "manifest_files": 800,
+  "git_heads": {
+    "0baaaf1927ad07160ef8c8cffb4bb0e4c06fea9b": 17,
+    "fe87dde7c02ce742eca69618acb069c4779e303e": 28
+  },
+  "version_hash_matches": {
+    "exact": 144,
+    "CRLF-equivalent": 96
+  },
+  "environment": {
+    "autovacuum": "off",
+    "block_size": "8192",
+    "checksums": "off",
+    "data_storage": "tmpfs",
+    "encoding": "UTF8",
+    "image_id": "sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a",
+    "network": "none",
+    "segment_size": "1GB",
+    "version": "PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit"
+  },
+  "clock_flag_trials": [
+    "formal-e4/idle-5m/e4-idle5-r02-s43",
+    "formal-e4/idle-5m/e4-idle5-r03-s44--retry-01"
+  ],
+  "formal_fp_total": 3000,
+  "formal_fp_updated_old": 3000
+}
