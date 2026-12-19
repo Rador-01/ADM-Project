@@ -10,7 +10,9 @@ LP_REDIRECT = 2
 LP_DEAD = 3
 LP_NAMES = {LP_UNUSED: "unused", LP_NORMAL: "normal", LP_REDIRECT: "redirect", LP_DEAD: "dead"}
 
+HEAP_HASNULL = 0x0001
 HEAP_XMAX_INVALID = 0x0800
+MAX_TUPLES_PER_PAGE = 291
 
 
 def parse_page_header(page):
@@ -103,6 +105,7 @@ def parse_page(page, page_no):
             "id": None,
             "secret": None,
             "error": None,
+            "method": "pointer",
         }
         records.append(rec)
 
@@ -116,13 +119,103 @@ def parse_page(page, page_no):
         tup = parse_tuple_header(page, lp["off"])
         rec["xmin"] = tup["xmin"]
         rec["xmax"] = tup["xmax"]
-        deleted = tup["xmax"] != 0 and not (tup["infomask"] & HEAP_XMAX_INVALID)
-        rec["status"] = "deleted" if deleted else "live"
+        rec["status"] = "deleted" if is_deleted(tup) else "live"
         try:
             rec["id"], rec["secret"] = decode_secrets_row(page, lp["off"], lp["len"], tup["hoff"])
         except (ValueError, struct.error, UnicodeDecodeError) as e:
             rec["error"] = str(e)
+
+    records.extend(find_residual(page, page_no, header, records))
     return header, records
+
+
+def align8(n):
+    return (n + 7) & ~7
+
+
+def is_deleted(tup):
+    return tup["xmax"] != 0 and not (tup["infomask"] & HEAP_XMAX_INVALID)
+
+
+def covered_end(pos, covered):
+    for start, end in covered:
+        if start <= pos < end:
+            return end
+    return None
+
+
+def next_limit(pos, covered, special):
+    return min([start for start, end in covered if start > pos] + [special])
+
+
+def is_candidate(tup):
+    return (tup["hoff"] == 24 and tup["natts"] == 2 and not (tup["infomask"] & HEAP_HASNULL)
+            and tup["xmin"] >= 2 and 1 <= tup["ctid"][1] <= MAX_TUPLES_PER_PAGE)
+
+
+def read_residual(page, page_no, pos, limit):
+    if limit - pos < 30:
+        return None
+    tup = parse_tuple_header(page, pos)
+    if not is_candidate(tup):
+        return None
+    rec = {
+        "page": page_no,
+        "lp": None,
+        "lp_flags": "none",
+        "lp_off": pos,
+        "lp_len": None,
+        "xmin": tup["xmin"],
+        "xmax": tup["xmax"],
+        "status": "deleted" if is_deleted(tup) else "unknown",
+        "id": struct.unpack_from("<i", page, pos + 24)[0],
+        "secret": None,
+        "error": None,
+        "method": "residual",
+    }
+    try:
+        secret, end = read_text(page, pos + 28)
+        if end > limit:
+            raise ValueError("value runs past the free bytes")
+        if not secret or not secret.isprintable():
+            raise ValueError("empty or unprintable value")
+        rec["secret"] = secret
+        rec["lp_len"] = end - pos
+    except (ValueError, struct.error, UnicodeDecodeError) as e:
+        rec["status"] = "partial"
+        rec["error"] = str(e)
+    return rec
+
+
+def find_residual(page, page_no, header, records):
+    covered = sorted((r["lp_off"], r["lp_off"] + r["lp_len"]) for r in records
+                     if r["lp_flags"] == "normal" and r["lp_len"] > 0)
+    found = []
+    pos = align8(header["lower"])
+    while pos + TUPLE_HEADER_SIZE <= header["special"]:
+        end = covered_end(pos, covered)
+        if end is not None:
+            pos = align8(end)
+            continue
+        rec = read_residual(page, page_no, pos, next_limit(pos, covered, header["special"]))
+        if rec:
+            found.append(rec)
+        if rec and rec["lp_len"]:
+            pos = align8(pos + rec["lp_len"])
+        else:
+            pos += 8
+    return found
+
+
+def mark_duplicates(records):
+    seen = {(r["xmin"], r["id"], r["secret"]) for r in records if r["method"] == "pointer" and r["secret"] is not None}
+    for r in records:
+        if r["method"] != "residual" or r["secret"] is None:
+            continue
+        key = (r["xmin"], r["id"], r["secret"])
+        if key in seen:
+            r["status"] = "duplicate"
+        seen.add(key)
 
 
 def parse_file(path):
@@ -138,4 +231,5 @@ def parse_file(path):
         header["page"] = page_no
         pages.append(header)
         records.extend(recs)
+    mark_duplicates(records)
     return pages, records

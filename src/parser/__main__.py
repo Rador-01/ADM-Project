@@ -8,7 +8,7 @@ def show(value):
     return "" if value is None else value
 
 
-FIELDS = ["page", "lp", "lp_flags", "lp_off", "lp_len", "xmin", "xmax", "status", "id", "secret", "error"]
+FIELDS = ["page", "lp", "lp_flags", "lp_off", "lp_len", "xmin", "xmax", "status", "id", "secret", "error", "method"]
 
 
 def main():
@@ -27,13 +27,13 @@ def main():
 
     if args.rows:
         print()
-        print("page  lp   flags    off   len  xmin   xmax   status   id     secret")
+        print("page  lp   flags    off   len  xmin   xmax   method    status     id     secret")
         for r in records:
             if args.rows != "all" and r["status"] != args.rows:
                 continue
-            print(f"{r['page']:<5} {r['lp']:<4} {r['lp_flags']:<8} {r['lp_off']:<5} {r['lp_len']:<4} "
-                  f"{show(r['xmin']):<6} {show(r['xmax']):<6} {show(r['status']):<8} {show(r['id']):<6} "
-                  f"{show(r['secret'])} {show(r['error'])}")
+            print(f"{r['page']:<5} {show(r['lp']):<4} {r['lp_flags']:<8} {r['lp_off']:<5} {show(r['lp_len']):<4} "
+                  f"{show(r['xmin']):<6} {show(r['xmax']):<6} {r['method']:<9} {show(r['status']):<10} "
+                  f"{show(r['id']):<6} {show(r['secret'])} {show(r['error'])}")
 
     if args.csv:
         with open(args.csv, "w", newline="") as f:
@@ -41,11 +41,15 @@ def main():
             writer.writeheader()
             writer.writerows(records)
 
-    counts = Counter(r["status"] for r in records)
-    errors = sum(1 for r in records if r["error"])
+    pointer = [r for r in records if r["method"] == "pointer"]
+    counts = Counter(r["status"] for r in pointer)
+    errors = sum(1 for r in pointer if r["error"])
+    residual = Counter(r["status"] for r in records if r["method"] == "residual")
     print()
-    print(f"pages: {len(pages)}  pointers: {len(records)}  live: {counts['live']}  "
+    print(f"pages: {len(pages)}  pointers: {len(pointer)}  live: {counts['live']}  "
           f"deleted: {counts['deleted']}  no data: {counts['no data']}  errors: {errors}")
+    print(f"residual: deleted: {residual['deleted']}  unknown: {residual['unknown']}  "
+          f"partial: {residual['partial']}  duplicate: {residual['duplicate']}")
 
 
 if __name__ == "__main__":
