@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import random
+import re
 import subprocess
 import sys
 import time
@@ -27,11 +28,11 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def trial_configs(condition, base_seed, repetitions, idle_minutes=0, workload="none"):
+def trial_configs(condition, base_seed, repetitions, idle_minutes=0, workload="none", start_repetition=1):
     if condition not in ("E1", "E2", "E4", "E5"):
         raise ValueError("unsupported condition")
-    if base_seed < 0 or repetitions < 1 or repetitions > 5:
-        raise ValueError("seed must be nonnegative and repetitions must be between 1 and 5")
+    if base_seed < 0 or repetitions < 1 or start_repetition < 1 or start_repetition + repetitions - 1 > 5:
+        raise ValueError("seed must be nonnegative and repetition range must fit within 1 to 5")
     if idle_minutes not in IDLE_MINUTES or (condition != "E4" and idle_minutes != 0):
         raise ValueError("idle minutes are 0, 1, 5 or 10 for E4 only")
     if workload not in WORKLOADS or (condition == "E5") != (workload != "none"):
@@ -43,7 +44,7 @@ def trial_configs(condition, base_seed, repetitions, idle_minutes=0, workload="n
                  selected_deletions=0 if condition == "E1" else STANDARD_DELETIONS,
                  idle_minutes=idle_minutes, workload=workload,
                  inserts=WORKLOADS[workload][0], updates=WORKLOADS[workload][1])
-            for i in range(1, repetitions + 1)]
+            for i in range(start_repetition, start_repetition + repetitions)]
 
 
 def fixtures(config):
@@ -95,6 +96,49 @@ def sql(container, statement):
     return command(["docker", "exec", "-i", container, "psql", "-X", "-qAt",
                     "-v", "ON_ERROR_STOP=1", "-U", "t1", "-d", "carving"], data=statement)
 
+
+
+def trial_directory_name(config):
+    attempt = config.get("attempt")
+    if attempt is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}", attempt):
+        raise ValueError("attempt must be a short alphanumeric label with optional _ or -")
+    return config["trial_id"] + (f"--{attempt}" if attempt else "")
+
+
+def wait_for_final_server(container, timeout=60):
+    """Temporary init server is socket-only; authenticate to final server over loopback TCP."""
+    deadline = time.monotonic() + timeout
+    last_error = "no connection attempted"
+    while time.monotonic() < deadline:
+        try:
+            probe = subprocess.run(["docker", "exec", container, "pg_isready", "-h", "127.0.0.1",
+                                    "-U", "t1", "-d", "carving", "-t", "2"],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
+            if probe.returncode == 0:
+                auth = subprocess.run(["docker", "exec", "-e", "PGPASSWORD=t1", container, "psql", "-X",
+                                       "-qAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "t1",
+                                       "-d", "carving", "-c", "SELECT current_database();"],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
+                if auth.returncode == 0 and auth.stdout.strip() == "carving":
+                    return
+                last_error = auth.stderr.strip() or "authenticated database probe failed"
+            else:
+                last_error = probe.stderr.strip() or probe.stdout.strip() or "server not ready"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            last_error = str(exc)
+        time.sleep(min(1, max(0, deadline - time.monotonic())))
+    raise RuntimeError(f"final PostgreSQL server not ready within {timeout}s: {last_error}")
+
+
+def save_container_logs(container, directory):
+    """Capture both streams even for a stopped container, before removing it."""
+    result = subprocess.run(["docker", "logs", "--timestamps", container], stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, timeout=15, check=False, cwd=ROOT)
+    with (directory / "container.log").open("x", encoding="utf-8") as file:
+        file.write(result.stdout)
+        file.write(result.stderr)
+    if result.returncode:
+        raise RuntimeError(f"docker logs failed with exit code {result.returncode}")
 
 def hashes():
     files = ["src/parser/heap.py", "src/parser/__main__.py", "experiments/evaluate_recovery.py",
@@ -152,7 +196,7 @@ def record_evaluation(directory, config, rows, truth, filename="evaluation.csv",
 
 
 def execute_trial(config, root, image):
-    directory = root / config["trial_id"]
+    directory = root / trial_directory_name(config)
     directory.mkdir(parents=False, exist_ok=False)
     started = time.monotonic()
     write_json_exclusive(directory / "config.json", {**config, "image": image, "started_utc": now(),
@@ -163,20 +207,14 @@ def execute_trial(config, root, image):
     container = None
     events = []
     try:
-        container = command(["docker", "run", "-d", "--rm", "--network", "none", "--tmpfs",
+        container = command(["docker", "run", "-d", "--network", "none", "--tmpfs",
             "/var/lib/postgresql/data:rw,size=128m", "-e", "POSTGRES_USER=t1", "-e",
             "POSTGRES_PASSWORD=t1", "-e", "POSTGRES_DB=carving", image,
             "postgres", "-c", "autovacuum=off"]).strip()
         if not container or any(c not in "0123456789abcdef" for c in container):
             raise RuntimeError("invalid container ID")
-        for _ in range(60):
-            probe = subprocess.run(["docker", "exec", container, "pg_isready", "-U", "t1", "-d", "carving"],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if probe.returncode == 0:
-                break
-            time.sleep(1)
-        else:
-            raise RuntimeError("isolated container did not become ready")
+        wait_for_final_server(container)
+        events.append({"event": "final_server_ready", "time_utc": now(), "probe": "authenticated loopback TCP"})
         settings = sql(container, "SELECT version(); SHOW block_size; SHOW segment_size; SHOW autovacuum; "
                                   "SHOW server_encoding; SHOW data_checksums;").splitlines()
         if len(settings) != 6 or settings[1] != "8192" or settings[3] != "off":
@@ -238,10 +276,19 @@ def execute_trial(config, root, image):
         raise
     finally:
         if container:
-            try:
-                command(["docker", "stop", "-t", "5", container])
-            except Exception as exc:
-                events.append({"event": "cleanup_failed", "error": str(exc), "container": container})
+            preserve_container = False
+            if any(event["event"] == "failed" for event in events):
+                try:
+                    save_container_logs(container, directory)
+                except Exception as exc:
+                    preserve_container = True
+                    events.append({"event": "container_logs_failed", "error": str(exc), "container": container,
+                                   "action": "container retained for manual log retrieval"})
+            if not preserve_container:
+                try:
+                    command(["docker", "rm", "-f", container])
+                except Exception as exc:
+                    events.append({"event": "cleanup_failed", "error": str(exc), "container": container})
         write_json_exclusive(directory / "execution.json", {"duration_seconds": time.monotonic() - started,
                                                               "events": events})
 
@@ -251,6 +298,8 @@ def main(argv=None):
     p.add_argument("--condition", required=True, choices=("E1", "E2", "E4", "E5"))
     p.add_argument("--base-seed", type=int, required=True)
     p.add_argument("--repetitions", type=int, default=5)
+    p.add_argument("--start-repetition", type=int, default=1, help="first planned repetition, 1–5")
+    p.add_argument("--attempt", help="unique artifact directory suffix for a retry; trial identity stays unchanged")
     p.add_argument("--idle-minutes", type=int, default=0, choices=IDLE_MINUTES)
     p.add_argument("--workload", choices=tuple(WORKLOADS), default="none")
     p.add_argument("--output-root", type=Path, required=True, help="existing directory for new trial directories")
@@ -259,22 +308,25 @@ def main(argv=None):
     p.add_argument("--execute", action="store_true", help="run the trials; default is dry-run")
     args = p.parse_args(argv)
     try:
-        configs = trial_configs(args.condition, args.base_seed, args.repetitions, args.idle_minutes, args.workload)
+        configs = trial_configs(args.condition, args.base_seed, args.repetitions, args.idle_minutes, args.workload, args.start_repetition)
         if args.paired_vacuum and args.condition != "E2":
             raise ValueError("paired VACUUM is only supported with E2")
         for config in configs:
             config["paired_vacuum"] = args.paired_vacuum
+            if args.attempt is not None:
+                config["attempt"] = args.attempt
+            trial_directory_name(config)
         if not args.output_root.is_dir():
             raise ValueError("output root must already exist")
         for config in configs:
-            if (args.output_root / config["trial_id"]).exists():
-                raise FileExistsError(f"trial directory already exists: {config['trial_id']}")
+            if (args.output_root / trial_directory_name(config)).exists():
+                raise FileExistsError(f"trial directory already exists: {trial_directory_name(config)}")
         for config in configs:
-            print(json.dumps({**config, "output": str(args.output_root / config["trial_id"]),
+            print(json.dumps({**config, "output": str(args.output_root / trial_directory_name(config)),
                               "image": args.image, "mode": "execute" if args.execute else "dry-run"}))
         print("Actions: create trial artifacts; start isolated tmpfs container; load synthetic rows; "
               "snapshot and validate E1; delete if applicable; idle or run workload if applicable; "
-              "snapshot before verification; optional paired VACUUM and snapshot; score; stop only the trial container.")
+              "snapshot before verification; optional paired VACUUM and snapshot; score; remove only the trial container.")
         if args.execute:
             for config in configs:
                 execute_trial(config, args.output_root, args.image)
