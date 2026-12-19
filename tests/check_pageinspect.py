@@ -10,6 +10,7 @@ def main():
     args = parser.parse_args()
 
     pages, records = parse_file(args.file)
+    records = [r for r in records if r["method"] == "pointer"]
     errors = []
 
     with connect() as conn:
