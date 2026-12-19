@@ -53,3 +53,29 @@ python experiments/evaluate_recovery.py /path/to/parser.csv --ground-truth /path
 For J2 compatibility, `--mode all` and `--mode claimed-deleted` still accept simple `id,secret` CSVs and the historical results schema. `all` does not measure false positives; `claimed-deleted` counts unique incorrect claims. For these modes, provide `--total-rows` when known instead of assuming 1,000. The existing J2 results file remains unchanged by the J3 upgrade.
 
 Run the offline tests with `python -m unittest -v tests.test_parser tests.test_evaluate_recovery`. They use synthetic records and the fixed heap samples; they do not execute database operations or populate results files.
+
+## J3 isolated trial runner
+
+`experiments/run_j3_trials.py` prepares and automates E1, E2, E4 and proposed E5 trials. Its default is **dry-run**: it prints the five planned trials and actions without creating files, connecting to PostgreSQL or invoking Docker. Workload sizes, scoring and [J3 draft predictions](../predictions/j3_draft.md) require team review before measurements; commit the agreed predictions before running trials.
+
+Each repetition creates a new directory under an existing output root and refuses an existing trial directory. Seeds are `base-seed` through `base-seed + repetitions - 1`. Use the same seed schedule for comparable conditions, and a different seed within each condition. Fixtures are deterministic synthetic values generated from separately derived pseudorandom streams; these are not secrets and must not be used as real credentials. The standard dataset contains 1,000 rows; E2/E4/E5 select 100 deletions. E1 is a no-delete baseline. The output is separate from historical J2 fixtures and results.
+
+- E1 loads data, snapshots, and checks all 1,000 pointer records as live exact pairs.
+- E2 captures the required snapshot immediately after deletion.
+- E4 captures after 0, 1, 5 or 10 minutes of idle time after deletion; use a distinct condition per delay.
+- E5 proposes separate `insert-100`, `insert-500`, `update-100` and `update-500` conditions. Updates target surviving rows and intentionally scan the table. Those scans and the old versions created by updates can affect recovery and false positives. Review these workloads with the team before running.
+
+With `--execute`, the runner starts a fresh network-isolated Docker container, uses a tmpfs data directory, disables autovacuum, and stops only that newly created container after the trial. It never resets the project's existing database or Docker volume. It does not publish a port. Do not access the trial container concurrently: isolation cannot prevent a host administrator from using `docker exec`. The required post-delete or post-workload snapshot is taken before verification queries. E5's deliberate workload is the only table access between deletion and snapshot; its update scan can prune pages. Each snapshot uses CHECKPOINT and a file copy, not an atomic filesystem snapshot; the relation must be below 1 GB and use 8 KB pages. The runner validates these constraints and E1 before proceeding.
+
+For each trial, the new directory holds config and code hashes, environment and image ID, reproducible dataset and deletion ground truth, insert/update fixtures, snapshot heaps and metadata, parser CSV and logs, E1 validation, per-trial J3 evaluation (E2/E4/E5), and a duration/event log, including failures where possible. Ground truth is generated separately and the parser sees only the heap. The runner checks the count returned by DELETE and later checks selected IDs are absent, but does not export database-derived pre-delete ground truth; E1 checks the loaded snapshot against the dataset. Review this evidence and invalid trials before analysis. A failed trial directory is retained; choose a new identifier instead of reusing it.
+
+Preview examples, from the repository root, using an existing directory such as `/tmp`:
+
+```sh
+python -m experiments.run_j3_trials --condition E1 --base-seed 42 --output-root /tmp
+python -m experiments.run_j3_trials --condition E2 --base-seed 42 --output-root /tmp
+python -m experiments.run_j3_trials --condition E4 --idle-minutes 5 --base-seed 42 --output-root /tmp
+python -m experiments.run_j3_trials --condition E5 --workload insert-100 --base-seed 42 --output-root /tmp
+```
+
+Repeat E4 with `--idle-minutes 0`, `1`, `5` and `10`, and E5 with each approved workload. The default is five repetitions; `--repetitions` accepts 1–5. For a later authorized run, replace `/tmp` with a dedicated existing evidence directory, review the printed plan, and add `--execute`. The execution flag starts containers and performs DELETE and, for E5, workload operations in those new synthetic databases. E2's `after_condition.heap` and ground truth can be used as a before-defense reference, and optional paired mode captures both snapshots in the same running container before SQL verification. For a future paired trial, `--paired-vacuum` on E2 prepares a VACUUM and an after-VACUUM snapshot before verification, with separate evaluation and duration. It has not been validated against a live database and needs Aya’s protocol review before use.
