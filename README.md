@@ -39,6 +39,10 @@ python -m src.parser snapshots/after_delete.heap --rows deleted
 
 `--rows` can be all, deleted or live. `--csv out.csv` saves every record.
 
+The parser finds rows in two ways, shown in the method column. The pointer method follows each line pointer of a page to its row, like PostgreSQL does. The residual method scans the bytes of the page that no line pointer covers, in 8 byte steps. It keeps a spot only if it looks like a row header of our table (header of 24 bytes, 2 columns, no NULLs, valid xmin and ctid) followed by a readable value. It never uses the ground truth.
+
+Pointer records have the status live, deleted (xmax set) or no data (the pointer no longer leads to a row). Residual records have the status deleted (xmax set), unknown (xmax not set but no pointer leads to the row), partial (the header looks right but the value is broken, only the id is kept) or duplicate (an old copy of a row already found, left behind when PostgreSQL compacted the page). A duplicate is never counted as a recovery. The summary prints one line per method.
+
 Check the parser against pageinspect (right after a snapshot) and run the tests:
 
 ```
@@ -63,4 +67,4 @@ Values look like SECRET-000042-k3f9a1. The same seed always gives the same data.
 
 ## Parser limits
 
-Only the secrets schema (integer and text), no NULLs, no TOAST or compressed values. Only rows reachable through line pointers, leftover bytes in free space are not searched yet. A row locked with SELECT FOR UPDATE would also show as deleted.
+Only the secrets schema (integer and text), no NULLs, no TOAST or compressed values. The residual method only finds rows whose header survived. A row with an overwritten header is not found, even if part of its value is still in the file. A missing pointer does not prove the bytes are erased. Deleted is what the row header claims, not a visibility check: a row locked with SELECT FOR UPDATE or deleted by a transaction that rolled back would also show as deleted. The pageinspect check only compares pointer records.
