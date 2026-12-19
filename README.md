@@ -34,7 +34,7 @@ On Windows, activate with `.venv\Scripts\activate`. Run every script as a module
 
 Open psql: `docker compose exec postgres psql -U t1 -d carving`
 
-Reset the database: `docker compose down -v`, then `docker compose up -d --wait`
+Reset the database: `docker compose down -v`, then `docker compose up -d --wait` and run `python -m database.generate` again.
 
 ## Schema and data
 
@@ -74,10 +74,10 @@ residual: deleted: 0  unknown: 0  partial: 0  duplicate: 0
 ## Parser
 
 ```
-python -m src.parser snapshots/after_delete.heap --rows deleted --csv out.csv
+python -m src.parser snapshots/after_delete.heap --rows deleted --csv snapshots/after_delete.csv
 ```
 
-The parser reads the file directly, without SQL or pageinspect. It prints the page headers and two summary lines. `--rows` can be all, deleted or live. `--csv out.csv` saves every record. From Python:
+The parser reads the file directly, without SQL or pageinspect. It prints the page headers and two summary lines. `--rows` can be all, deleted or live. `--csv` saves every record. Write the CSV into snapshots/ so it is not committed by mistake. From Python:
 
 ```python
 from src.parser.heap import parse_file
