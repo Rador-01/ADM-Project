@@ -1,111 +1,86 @@
-# ADM Project T1: Page Carving
+# ADM Project T1: PostgreSQL Page Carving
 
-After a DELETE in PostgreSQL, can someone who copies the raw table file read the deleted rows? We write a Python parser for raw heap pages, try to recover deleted rows, and test VACUUM as a defense.
+PostgreSQL can leave deleted row contents in heap pages after a committed `DELETE`. This project parses copied heap files to measure recovery of synthetic records and evaluates standard `VACUUM` as a defense.
 
-Seed paper: J. Wagner, A. Rasin, J. Grier. Database forensic analysis through internal structure carving. Digital Investigation 14 (DFRWS 2015). doi:10.1016/j.diin.2015.05.013
+Team: Houda Toudali, Aya Benjelloun and Riad Benbrahim. The project builds on Wagner, Rasin and Grier, “Database forensic analysis through internal structure carving” (DFRWS 2015), [doi:10.1016/j.diin.2015.05.013](https://doi.org/10.1016/j.diin.2015.05.013).
 
-Everything runs locally in Docker with synthetic data.
+## Threat model and scope
 
-## Team
+The attacker has a read-only copy of the table's raw heap file and knows its schema, but does not know the deleted values or need database access during recovery. The parser follows line pointers and scans uncovered page regions for residual tuples. An independent evaluator compares complete `(id, secret)` pairs against ground truth. Experiments use local PostgreSQL 16 and synthetic data, with autovacuum disabled. WAL, backups, indexes, memory and storage-level remnants are outside the evaluation.
 
-- Houda Toudali
-- Aya Benjelloun
-- Riad Benbrahim
+## Repository
 
-## Requirements
+- `database/`: schema, synthetic data generator, connection settings and heap snapshots.
+- `src/parser/`: heap parser; `src/defense/`: defense summary and plot tools.
+- `experiments/`: trial runner, evaluator, audit, plotting scripts and fixtures.
+- `tests/` and `samples/`: offline tests and fixed heap samples.
+- `results/`: committed measurements, including the [J3 audit](results/j3_audit/) and [E6 VACUUM results](results/e6/).
+- `docs/` and `predictions/`: methodology, reports and predictions.
+- [Paper](paper.pdf) and [presentation](presentation_adm.pdf).
 
-Docker Desktop and Python 3 (tested with 3.12). The only Python dependency is psycopg, listed in requirements.txt.
+## Installation
 
-The database runs in Docker from compose.yaml: PostgreSQL 16 (image postgres:16, version 16.16 when we tested), 8 KB pages, data checksums off and autovacuum off. It listens on port 5433 of localhost with user t1, password t1 and database carving. These are lab only credentials. The pageinspect extension is installed on the first start, only to check the parser. docs/environment.txt records the exact version and settings, and `python -m database.env_info` writes it again.
+Use Linux or Windows with WSL 2. On Windows, run these commands in a WSL Linux shell and enable Docker Desktop's WSL integration. Install Python 3 with `venv` and `pip`, and Docker with the Compose plugin. Python 3.12 was used for the project. From the repository root:
 
-## Setup
-
-From the repository root:
-
-```
+```sh
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
+```
+
+The requirements include psycopg with its binary package for database access, and matplotlib and numpy for figures. Offline tests and plotting do not require a running database. The live demonstration requires Docker and an available PostgreSQL 16 image.
+
+## Live attack and defense demonstration
+
+Run only in a disposable local lab. The following starts the Compose database on `127.0.0.1:5433` with lab credentials, creates 1,000 synthetic rows, deletes 100, and captures and parses snapshots before and after `VACUUM`. **The generator drops and recreates `secrets`**, and snapshot names overwrite existing files. Do not run this against data you need to preserve.
+
+```sh
 docker compose up -d --wait
 python -m database.generate --rows 1000 --seed 42
-```
-
-On Windows, activate with `.venv\Scripts\activate`. Run every script as a module from the repository root.
-
-Open psql: `docker compose exec postgres psql -U t1 -d carving`
-
-Reset the database: `docker compose down -v`, then `docker compose up -d --wait` and run `python -m database.generate` again.
-
-## Schema and data
-
-```sql
-CREATE TABLE secrets (
-    id integer NOT NULL,
-    secret text NOT NULL
-) WITH (autovacuum_enabled = false);
-```
-
-`python -m database.generate` drops and recreates this table, then inserts the rows in id order. Values look like SECRET-000042-k3f9a1, and the same seed always gives the same data. The dataset is saved to data/dataset_n1000_s42.csv. This CSV is the ground truth, the parser never reads it.
-
-Both columns are NOT NULL and the values are short, so rows have no null bitmap and nothing is TOASTed or compressed. A row is 49 bytes and takes 56 bytes in the page because of alignment. A page holds 136 rows, so 1000 rows fill 8 pages.
-
-## Snapshots
-
-`python -m database.snapshot <name>` copies the raw table file at one moment. This copy is the stolen file of our threat model. The script finds the file path in the catalog without reading the table, runs CHECKPOINT so every change is written to the file, and copies the file out of the container with docker cp into snapshots/<name>.heap. It checks the size and writes snapshots/<name>.json with the time, source path, page count and sha256.
-
-Never run a SELECT on secrets between the DELETE and the snapshot. Reading a nearly full page makes PostgreSQL prune it, which removes the pointers of the deleted rows and overwrites most of their bytes.
-
-Example run:
-
-```
-python -m database.generate --rows 1000 --seed 42
-docker compose exec postgres psql -U t1 -d carving -c "DELETE FROM secrets WHERE id % 10 = 0;"
+docker compose exec postgres psql -U t1 -d carving -v ON_ERROR_STOP=1 -c 'DELETE FROM secrets WHERE id % 10 = 0;'
 python -m database.snapshot after_delete
-python -m src.parser snapshots/after_delete.heap --rows deleted
-```
-
-The parser prints the 100 deleted rows and ends with:
-
-```
-pages: 8  pointers: 1000  live: 900  deleted: 100  no data: 0  errors: 0
-residual: deleted: 0  unknown: 0  partial: 0  duplicate: 0
-```
-
-## Parser
-
-```
 python -m src.parser snapshots/after_delete.heap --rows deleted --csv snapshots/after_delete.csv
+docker compose exec postgres psql -U t1 -d carving -v ON_ERROR_STOP=1 -c 'VACUUM secrets;'
+python -m database.snapshot after_vacuum
+python -m src.parser snapshots/after_vacuum.heap --rows deleted --csv snapshots/after_vacuum.csv
 ```
 
-The parser reads the file directly, without SQL or pageinspect. It prints the page headers and two summary lines. `--rows` can be all, deleted or live. `--csv` saves every record. Write the CSV into snapshots/ so it is not committed by mistake. From Python:
+Do not query the table between deletion and the second snapshot: a table scan can prune pages and change recovery. The parser reads the copied files without SQL. `--rows` filters displayed records; `--csv` exports all records, including residual and diagnostic candidates. Standard VACUUM reclaims obsolete tuple space but is not secure erasure. See [defense methodology](docs/defense.md) and [experiment procedures](experiments/README.md) for paired measurements and evaluation.
 
-```python
-from src.parser.heap import parse_file
+## Reproduce figures from committed results
 
-pages, records = parse_file("snapshots/after_delete.heap")
+These commands read the committed summary and per-trial CSVs and write figures to `/tmp`; they do not run database experiments. The J3 plotter refuses to overwrite existing output figures, so use a fresh output directory on each run.
+
+```sh
+python -m experiments.plot_j3_results --audit results/j3_audit --out /tmp/adm-j3-figures
+python -m src.defense.plot --summary results/e6/summary.csv --out /tmp/adm-vacuum.pdf
 ```
 
-Each record has page, lp, lp_flags, lp_off, lp_len, xmin, xmax, status, id, secret, error and method. The CSV has the same columns.
+The first command produces the E2 immediate, E4 idle, E5 workload and pointer versus residual plots in PDF and PNG. The second produces the E6 paired VACUUM figure. Repeating the full offline audit requires the separately retained original evidence archive; see the [audit instructions](results/j3_audit/README.md).
 
-The parser finds rows in two ways, shown in the method column. The pointer method follows each line pointer of a page to its row, like PostgreSQL does. The residual method scans the bytes of the page that no line pointer covers, in 8 byte steps. It keeps a spot only if it looks like a row header of our table (header of 24 bytes, 2 columns, no NULLs, valid xmin and ctid) followed by a readable value. It never uses the ground truth.
+## Experimental findings
 
-Pointer records have the status live, deleted (xmax set) or no data (the pointer no longer leads to a row). Residual records have the status deleted (xmax set), unknown (xmax not set but no pointer leads to the row), partial (the header looks right but the value is broken, only the id is kept) or duplicate (an old copy of a row already found, left behind when PostgreSQL compacted the page). A duplicate is never counted as a recovery.
+Each condition has five trials, with 100 selected deletions per trial. Rates below are median combined exact-pair recovery, with observed minimum and maximum. Combined recovery includes pointer matches and additional residual matches; false positives are complete deleted claims outside the selected ground truth.
 
-## Tests
+| Condition | Combined recovery | False positives per trial |
+| --- | ---: | ---: |
+| E2 immediate | 100% (100–100%) | 0 |
+| E4 idle 0, 1, 5 or 10 minutes | 100% (100–100%) each | 0 |
+| E5 100 or 500 inserts | 100% (100–100%) each | 0 |
+| E5 100 updates | 5% (3–7%) | 100 |
+| E5 500 updates | 0% (0–0%) | 500 |
+| E6 before / after VACUUM | 100% / 12% (8–17% after) | 0 |
 
+In the update trials, all reported false positives matched old versions of updated rows. In E6, after-VACUUM pointer recovery was 0% while residual recovery accounted for the remaining combined matches; median runner-measured VACUUM time was 85.2 ms. These are small, controlled experiments, not guarantees for other databases. Two E4 trials have recorded clock anomalies; see the [J3 results and limitations](docs/attacker/j3_results.md).
+
+## Automated tests
+
+```sh
+python -m unittest -v
 ```
-python -m unittest
-python -m tests.check_pageinspect snapshots/after_delete.heap
-```
 
-The 7 unit tests need no database. They use three fixed snapshots in samples/: after_delete (right after deleting the ids ending in 0), after_select (the same after one SELECT count(*) pruned the pages) and after_vacuum (the same after VACUUM, with no SELECT before). They compare the decoded values with the generator, and check residual recovery, duplicates and a broken row.
+The suite uses fixed samples, synthetic records and mocks; it does not run database experiments. An optional `python -m tests.check_pageinspect snapshots/after_delete.heap` compares a snapshot with the current live table and requires the running database. Run it immediately after its matching snapshot, before changing the table.
 
-The pageinspect check compares every page header and line pointer of a snapshot with pageinspect, PostgreSQL's own raw page reader. It compares with the table as it is now, so run it right after the snapshot. It should print 0 mismatches.
+## Technical limitations
 
-## Parser limits
-
-Only the secrets schema (integer and text), no NULLs, no TOAST or compressed values. The residual method only finds rows whose header survived. A row with an overwritten header is not found, even if part of its value is still in the file. A missing pointer does not prove the bytes are erased. Deleted is what the row header claims, not a visibility check: a row locked with SELECT FOR UPDATE or deleted by a transaction that rolled back would also show as deleted. The pageinspect check only compares pointer records.
-
-## Files
-
-database/ holds the schema, the data generator, the snapshot script and the connection settings. src/parser/ is the parser. tests/ has the unit tests and the pageinspect check, and samples/ the three test snapshots. docs/ holds the proposal, the environment record, the defense notes and the paper text. data/ and snapshots/ are created when you run the scripts and are not committed.
+The parser targets the project's two-column `integer, text` schema with non-null, short, uncompressed values; it does not support TOAST or arbitrary schemas. Residual carving requires a sufficiently intact tuple header, and missing candidates do not prove physical erasure. The header-based deleted label is not a full transaction visibility check and can also identify old update versions, locks or rolled-back deletes. Snapshots use `CHECKPOINT` followed by a file copy, not an atomic snapshot; keep the table quiescent and use an unsegmented relation with 8 KB pages. Results depend on the tested PostgreSQL version, configuration, workload and scoring policy.
