@@ -1,86 +1,100 @@
-# ADM Project T1: PostgreSQL Page Carving
+# T1: Page Carving of PostgreSQL Heap Files
 
-PostgreSQL can leave deleted row contents in heap pages after a committed `DELETE`. This project parses copied heap files to measure recovery of synthetic records and evaluates standard `VACUUM` as a defense.
+A PostgreSQL `DELETE` can make a row invisible to SQL while its bytes remain in a heap file. This project parses copied heap pages to recover deleted synthetic records and measures how standard VACUUM affects recovery.
 
-Team: Houda Toudali, Aya Benjelloun and Riad Benbrahim. The project builds on Wagner, Rasin and Grier, “Database forensic analysis through internal structure carving” (DFRWS 2015), [doi:10.1016/j.diin.2015.05.013](https://doi.org/10.1016/j.diin.2015.05.013).
+Team: Riad Benbrahim (Builder), Houda Toudali (Attacker), and Aya Benjelloun (Defender and Writer).
 
 ## Threat model and scope
 
-The attacker has a read-only copy of the table's raw heap file and knows its schema, but does not know the deleted values or need database access during recovery. The parser follows line pointers and scans uncovered page regions for residual tuples. An independent evaluator compares complete `(id, secret)` pairs against ground truth. Experiments use local PostgreSQL 16 and synthetic data, with autovacuum disabled. WAL, backups, indexes, memory and storage-level remnants are outside the evaluation.
+The attacker has a read-only heap file copy and knows the PostgreSQL version and table schema, but has no database access or ground truth during recovery. The parser follows line pointers and searches uncovered page regions for residual tuples. An independent evaluator compares exact ID and secret pairs with synthetic ground truth. Experiments use a local PostgreSQL 16 Docker laboratory. File acquisition, WAL, backups, indexes, memory and physical disk recovery are outside scope.
 
-## Repository
+## Repository structure
 
-- `database/`: schema, synthetic data generator, connection settings and heap snapshots.
-- `src/parser/`: heap parser; `src/defense/`: defense summary and plot tools.
-- `experiments/`: trial runner, evaluator, audit, plotting scripts and fixtures.
-- `tests/` and `samples/`: offline tests and fixed heap samples.
-- `results/`: committed measurements, including the [J3 audit](results/j3_audit/) and [E6 VACUUM results](results/e6/).
-- `docs/` and `predictions/`: methodology, reports and predictions.
-- [Paper](paper.pdf) and [presentation](presentation_adm.pdf).
+- `database/`: schema, synthetic data generation, environment capture and heap snapshots.
+- `src/parser/`: heap parser; `src/defense/`: paired VACUUM summary and plot.
+- `experiments/`: trial runner, evaluator, audit and plotting scripts. See [experiment instructions](experiments/README.md).
+- `tests/` and `samples/`: offline unit tests and fixed synthetic heap snapshots.
+- `predictions/` and `docs/`: hypotheses, methodology and results reports.
+- [results/j3_audit/](results/j3_audit/): attacker trial summaries, evidence manifest and figures.
+- [results/e6/](results/e6/): paired VACUUM results and figure.
+- [paper.pdf](paper.pdf) and [presentation_adm.pdf](presentation_adm.pdf): final paper and presentation.
 
 ## Installation
 
-Use Linux or Windows with WSL 2. On Windows, run these commands in a WSL Linux shell and enable Docker Desktop's WSL integration. Install Python 3 with `venv` and `pip`, and Docker with the Compose plugin. Python 3.12 was used for the project. From the repository root:
+Use Linux or Windows Subsystem for Linux (WSL 2), Python 3.12, Git, and Docker with Compose. On Windows, enable Docker Desktop's WSL integration and run the following in the WSL terminal. On Linux, use a working Docker Engine and Compose plugin. Install the Python virtual-environment package for your distribution if `python3 -m venv` is unavailable.
 
-```sh
+```bash
+git clone https://github.com/Rador-01/ADM-Project.git
+cd ADM-Project
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-The requirements include psycopg with its binary package for database access, and matplotlib and numpy for figures. Offline tests and plotting do not require a running database. The live demonstration requires Docker and an available PostgreSQL 16 image.
+Run the remaining commands from the repository root. Python dependencies are `psycopg[binary]`, `matplotlib` and `numpy`.
 
 ## Live attack and defense demonstration
 
-Run only in a disposable local lab. The following starts the Compose database on `127.0.0.1:5433` with lab credentials, creates 1,000 synthetic rows, deletes 100, and captures and parses snapshots before and after `VACUUM`. **The generator drops and recreates `secrets`**, and snapshot names overwrite existing files. Do not run this against data you need to preserve.
+The following runs one new synthetic paired trial in a disposable, network-isolated Docker container. It captures an attack snapshot immediately after deletion and a second snapshot after standard VACUUM, before SQL verification. It records both evaluations and removes only its own container. The first runner command is a dry run; the second performs the experiment. It does not use the persistent Compose database.
 
-```sh
-docker compose up -d --wait
-python -m database.generate --rows 1000 --seed 42
-docker compose exec postgres psql -U t1 -d carving -v ON_ERROR_STOP=1 -c 'DELETE FROM secrets WHERE id % 10 = 0;'
-python -m database.snapshot after_delete
-python -m src.parser snapshots/after_delete.heap --rows deleted --csv snapshots/after_delete.csv
-docker compose exec postgres psql -U t1 -d carving -v ON_ERROR_STOP=1 -c 'VACUUM secrets;'
-python -m database.snapshot after_vacuum
-python -m src.parser snapshots/after_vacuum.heap --rows deleted --csv snapshots/after_vacuum.csv
+```bash
+demo_dir=$(mktemp -d)
+python -m experiments.run_j3_trials --condition E2 --paired-vacuum \
+  --base-seed 42 --repetitions 1 --output-root "$demo_dir"
+python -m experiments.run_j3_trials --condition E2 --paired-vacuum \
+  --base-seed 42 --repetitions 1 --output-root "$demo_dir" --execute
+python -m src.parser "$demo_dir/e2-r01-s42/after_condition.heap" --rows deleted
+python -m src.parser "$demo_dir/e2-r01-s42/after_vacuum.heap" --rows deleted
+cat "$demo_dir/e2-r01-s42/evaluation.csv"
+cat "$demo_dir/e2-r01-s42/evaluation_after_vacuum.csv"
+printf 'Trial evidence: %s\n' "$demo_dir"
 ```
 
-Do not query the table between deletion and the second snapshot: a table scan can prune pages and change recovery. The parser reads the copied files without SQL. `--rows` filters displayed records; `--csv` exports all records, including residual and diagnostic candidates. Standard VACUUM reclaims obsolete tuple space but is not secure erasure. See [defense methodology](docs/defense.md) and [experiment procedures](experiments/README.md) for paired measurements and evaluation.
+The trial directory holds the synthetic fixtures, snapshots, metadata, parser output and independent evaluations. For five-trial protocols and failed-attempt handling, see [experiment instructions](experiments/README.md) and [defense methodology](docs/defense.md).
 
-## Reproduce figures from committed results
+## Reproduce the published figures
 
-These commands read the committed summary and per-trial CSVs and write figures to `/tmp`; they do not run database experiments. The J3 plotter refuses to overwrite existing output figures, so use a fresh output directory on each run.
+These commands use committed summary CSVs and do not connect to PostgreSQL or run experiments. The attack plotting script creates four PDF/PNG figure pairs; the defense script creates the paired VACUUM PDF. `mktemp` avoids overwriting the committed figures.
 
-```sh
-python -m experiments.plot_j3_results --audit results/j3_audit --out /tmp/adm-j3-figures
-python -m src.defense.plot --summary results/e6/summary.csv --out /tmp/adm-vacuum.pdf
+```bash
+figures_dir=$(mktemp -d)
+python -m experiments.plot_j3_results --audit results/j3_audit --out "$figures_dir"
+python -m src.defense.plot --summary results/e6/summary.csv \
+  --out "$figures_dir/figure_vacuum.pdf"
+printf 'Figures: %s\n' "$figures_dir"
 ```
 
-The first command produces the E2 immediate, E4 idle, E5 workload and pointer versus residual plots in PDF and PNG. The second produces the E6 paired VACUUM figure. Repeating the full offline audit requires the separately retained original evidence archive; see the [audit instructions](results/j3_audit/README.md).
+## Verified findings
 
-## Experimental findings
+Each condition below has five synthetic trials, with 1,000 original rows and 100 selected deletions. Recovery is the percentage of exact deleted ID and value pairs explicitly classified as deleted. Combined recovery includes unique pointer and residual matches. Values are medians; ranges and trial evidence are in the linked results.
 
-Each condition has five trials, with 100 selected deletions per trial. Rates below are median combined exact-pair recovery, with observed minimum and maximum. Combined recovery includes pointer matches and additional residual matches; false positives are complete deleted claims outside the selected ground truth.
+| Condition | Pointer recovery | Combined recovery |
+|---|---:|---:|
+| Immediately after DELETE | 100% | 100% |
+| Idle 0, 1, 5 or 10 minutes | 100% each | 100% each |
+| 100 or 500 inserts | 100% each | 100% each |
+| 100 updates | 3% | 5% |
+| 500 updates | 0% | 0% |
+| After standard VACUUM | 0% | 12% (8% to 17%) |
 
-| Condition | Combined recovery | False positives per trial |
-| --- | ---: | ---: |
-| E2 immediate | 100% (100–100%) | 0 |
-| E4 idle 0, 1, 5 or 10 minutes | 100% (100–100%) each | 0 |
-| E5 100 or 500 inserts | 100% (100–100%) each | 0 |
-| E5 100 updates | 5% (3–7%) | 100 |
-| E5 500 updates | 0% (0–0%) | 500 |
-| E6 before / after VACUUM | 100% / 12% (8–17% after) | 0 |
+The paired VACUUM trials had 100% median recovery before VACUUM, an 88% median relative reduction in combined recovery, and an 85.2 ms median command duration including Docker and psql overhead. VACUUM left the heap at nine pages in those trials. Update trials produced deleted claims for old versions of updated records, counted as false positives against the selected deletion ground truth. Two five-minute idle trials have documented clock anomalies. See the [attacker results](docs/attacker/j3_results.md), [J3 audit](results/j3_audit/) and [E6 results](results/e6/).
 
-In the update trials, all reported false positives matched old versions of updated rows. In E6, after-VACUUM pointer recovery was 0% while residual recovery accounted for the remaining combined matches; median runner-measured VACUUM time was 85.2 ms. These are small, controlled experiments, not guarantees for other databases. Two E4 trials have recorded clock anomalies; see the [J3 results and limitations](docs/attacker/j3_results.md).
+## Tests
 
-## Automated tests
+Run all offline unit tests, including parser, evaluator, trial runner and defense tests:
 
-```sh
-python -m unittest -v
+```bash
+python -m unittest discover -v
 ```
 
-The suite uses fixed samples, synthetic records and mocks; it does not run database experiments. An optional `python -m tests.check_pageinspect snapshots/after_delete.heap` compares a snapshot with the current live table and requires the running database. Run it immediately after its matching snapshot, before changing the table.
+The optional pageinspect comparison requires a running PostgreSQL laboratory and a snapshot of the current table state:
+
+```bash
+python -m tests.check_pageinspect snapshots/after_delete.heap
+```
 
 ## Technical limitations
 
-The parser targets the project's two-column `integer, text` schema with non-null, short, uncompressed values; it does not support TOAST or arbitrary schemas. Residual carving requires a sufficiently intact tuple header, and missing candidates do not prove physical erasure. The header-based deleted label is not a full transaction visibility check and can also identify old update versions, locks or rolled-back deletes. Snapshots use `CHECKPOINT` followed by a file copy, not an atomic snapshot; keep the table quiescent and use an unsegmented relation with 8 KB pages. Results depend on the tested PostgreSQL version, configuration, workload and scoring policy.
+The parser supports the project's two-column integer and short text schema, 8 KB pages, and inline values. It does not support arbitrary schemas, NULL values, TOAST pointers or compressed values. Residual carving requires enough tuple header and value bytes to survive; unknown, partial and duplicate candidates are not counted as confirmed deleted recoveries. Deleted status is a header-based heuristic, not a complete transaction visibility check. CHECKPOINT and file copying are not atomic under concurrent writes. VACUUM reclaims space but does not guarantee secure erasure, and failed recovery does not prove data was erased.
+
+Seed paper: J. Wagner, A. Rasin and J. Grier, “Database forensic analysis through internal structure carving,” Digital Investigation 14, 2015, doi:10.1016/j.diin.2015.05.013.
